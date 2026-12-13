@@ -101,6 +101,86 @@ This will build the project and launch the application. If you have an exam conf
 
 ---
 
+## Switching Default Handler (FSEB vs. Official Safe Exam Browser)
+
+Windows resolves protocol links (`seb://`, `sebs://`, `seb-config://`) and `.seb` files by checking `HKEY_CURRENT_USER\Software\Classes\` (`HKCU`) **before** `HKEY_LOCAL_MACHINE\Software\Classes\` (`HKLM`).
+
+- Official Safe Exam Browser registers itself system-wide in `HKLM`.
+- FSEB registers user-level overrides in `HKCU` so it takes priority without modifying official SEB's installation.
+
+### Make FSEB the Default Handler
+
+**Option A — Using npm (from the cloned repository):**
+```bash
+npm run register-seb
+```
+
+**Option B — Using PowerShell (for standalone `FSEB.exe` / `.zip` release):**
+
+Replace `D:\Projects\FSEB\release\win-unpacked\FSEB.exe` with the actual path to your `FSEB.exe`, then run in PowerShell:
+
+```powershell
+$exe = "D:\Projects\FSEB\release\win-unpacked\FSEB.exe"
+$cmd = "`"$exe`" `"%1`""
+
+foreach ($proto in @("seb", "sebs", "seb-config")) {
+    $base = "HKCU\Software\Classes\$proto"
+    reg add $base /ve /t REG_SZ /d "URL:Safe Exam Browser Protocol" /f
+    reg add $base /v "URL Protocol" /t REG_SZ /d "" /f
+    reg add "$base\DefaultIcon" /ve /t REG_SZ /d "`"$exe`",0" /f
+    reg add "$base\shell\open\command" /ve /t REG_SZ /d $cmd /f
+}
+
+# Associate .seb file extension with FSEB
+reg add "HKCU\Software\Classes\.seb" /ve /t REG_SZ /d "FSEB.Configuration" /f
+reg add "HKCU\Software\Classes\FSEB.Configuration" /ve /t REG_SZ /d "FSEB Exam Configuration File" /f
+reg add "HKCU\Software\Classes\FSEB.Configuration\DefaultIcon" /ve /t REG_SZ /d "`"$exe`",0" /f
+reg add "HKCU\Software\Classes\FSEB.Configuration\shell\open\command" /ve /t REG_SZ /d $cmd /f
+
+# Override official SEB's ProgID in HKCU
+reg add "HKCU\Software\Classes\ConfigurationFileExtension" /ve /t REG_SZ /d "SEB Configuration File" /f
+reg add "HKCU\Software\Classes\ConfigurationFileExtension\DefaultIcon" /ve /t REG_SZ /d "`"$exe`",0" /f
+reg add "HKCU\Software\Classes\ConfigurationFileExtension\shell\open\command" /ve /t REG_SZ /d $cmd /f
+
+# Clear stale Explorer UserChoice and register OpenWithProgids
+reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.seb\UserChoice" /f 2>$null
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.seb\OpenWithProgids" /v "FSEB.Configuration" /t REG_NONE /f
+```
+
+---
+
+### Remove FSEB & Restore Official Safe Exam Browser as Default
+
+If you uninstall or delete FSEB, Windows may still try to launch the removed `FSEB.exe` path because the `HKCU` registry overrides remain. Deleting these `HKCU` keys immediately restores the original Safe Exam Browser (`HKLM`) as the default handler.
+
+**Option A — Using Command Prompt or PowerShell (works even after deleting FSEB):**
+
+```bat
+reg delete "HKCU\Software\Classes\seb" /f
+reg delete "HKCU\Software\Classes\sebs" /f
+reg delete "HKCU\Software\Classes\seb-config" /f
+reg delete "HKCU\Software\Classes\.seb" /f
+reg delete "HKCU\Software\Classes\FSEB.Configuration" /f
+reg delete "HKCU\Software\Classes\ConfigurationFileExtension" /f
+reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.seb\UserChoice" /f
+reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.seb\OpenWithProgids" /v "FSEB.Configuration" /f
+```
+
+> **Note:** If a command reports `The system was unable to find the specified registry key or value`, that key is already removed and can be safely ignored. Restart your web browser (Chrome/Edge) afterward so it picks up the restored handler.
+
+**Option B — Using npm (from the cloned repository):**
+```bash
+npm run unregister-seb
+```
+
+**Optional — Complete Removal of FSEB Files & App Data:**
+```powershell
+Remove-Item -Recurse -Force "$env:APPDATA\FSEB" -ErrorAction SilentlyContinue
+```
+Then delete the FSEB project or extracted release folder.
+
+---
+
 ## 6. How CodeChef & SEB-Protected Exams Run Seamlessly on FSEB (The Underlying Architecture)
 
 When assessment platforms such as **CodeChef**, **Moodle**, or **HackerRank** require an exam to be opened inside **Safe Exam Browser (SEB)**, they employ a multi-layered verification strategy spanning the operating system, HTTP networking, DOM runtime, and security headers. 

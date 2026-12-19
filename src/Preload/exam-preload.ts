@@ -73,7 +73,7 @@ const sebSecurity = {
 };
 
 const sebApi = {
-  version: '3.10.2.920',
+  version: '3.10.3.960',
   platform: 'Windows',
   security: sebSecurity,
 };
@@ -94,6 +94,29 @@ try {
 // by attaching event listeners that call event.preventDefault() and event.stopPropagation().
 // We wrap addEventListener BEFORE page scripts run to neutralise preventDefault
 // for anti-cheat blockers, while preserving editor-internal handlers to prevent double pasting.
+let isolatedClipGetCount = 0;
+let isolatedClipSetCount = 0;
+try {
+  if (typeof DataTransfer !== 'undefined' && DataTransfer.prototype) {
+    const _isoGetData = DataTransfer.prototype.getData;
+    if (typeof _isoGetData === 'function') {
+      DataTransfer.prototype.getData = function (format: string) {
+        isolatedClipGetCount++;
+        return _isoGetData.apply(this, arguments as unknown as [string]);
+      };
+    }
+    const _isoSetData = DataTransfer.prototype.setData;
+    if (typeof _isoSetData === 'function') {
+      DataTransfer.prototype.setData = function (format: string, data: string) {
+        isolatedClipSetCount++;
+        return _isoSetData.apply(this, arguments as unknown as [string, string]);
+      };
+    }
+  }
+} catch {
+  // Ignored
+}
+
 function isEditorElement(target: EventTarget | null, currentTarget: EventTarget | null): boolean {
   const el = (currentTarget || target) as (HTMLElement | null);
   if (!el) return false;
@@ -126,21 +149,11 @@ try {
         const isEditorListener = isEditorElement(this, null);
         let shouldNeutralize = isClipboardEvent;
 
-        // For copy and cut, always neutralize anti-cheat blockers
-        if (type === 'copy' || type === 'cut') {
-          shouldNeutralize = true;
-        }
-
-        // For paste, if listener is directly on the editor, allow editor's own paste logic
-        if (type === 'paste' && isEditorListener) {
-          shouldNeutralize = false;
-        }
-
         if (isKeyEvent && evt instanceof KeyboardEvent) {
           const keyLower = (evt.key || '').toLowerCase();
           const hasModifier = evt.ctrlKey || evt.metaKey || evt.altKey;
           if (hasModifier && (CLIPBOARD_KEYS.has(keyLower) || keyLower === 'alt')) {
-            shouldNeutralize = true;
+            shouldNeutralize = !isEditorListener;
           }
           // Protect Shift + Arrow text selection outside code editors
           const isArrowNav =
@@ -160,8 +173,11 @@ try {
           const origPreventDefault = evt.preventDefault.bind(evt);
           const origStopPropagation = evt.stopPropagation.bind(evt);
           const origStopImmediate = evt.stopImmediatePropagation.bind(evt);
+          let wantedPreventDefault = false;
+          const beforeGet = isolatedClipGetCount;
+          const beforeSet = isolatedClipSetCount;
 
-          evt.preventDefault = () => { /* neutralised by FSEB clipboard policy */ };
+          evt.preventDefault = () => { wantedPreventDefault = true; };
           evt.stopPropagation = () => { /* neutralised by FSEB clipboard policy */ };
           evt.stopImmediatePropagation = () => { /* neutralised by FSEB clipboard policy */ };
 
@@ -178,6 +194,16 @@ try {
           evt.preventDefault = origPreventDefault;
           evt.stopPropagation = origStopPropagation;
           evt.stopImmediatePropagation = origStopImmediate;
+
+          // If this listener actually read/wrote clipboardData (real editor handler like VS Code / Monaco / Ace),
+          // honor its preventDefault() so Chromium does not fall back to raw textarea input or discard setData().
+          if (
+            wantedPreventDefault &&
+            ((type === 'paste' && isolatedClipGetCount > beforeGet) ||
+              ((type === 'copy' || type === 'cut') && isolatedClipSetCount > beforeSet))
+          ) {
+            origPreventDefault();
+          }
           return;
         }
 
@@ -239,9 +265,11 @@ try {
 // Injects into the main world so Monaco Editor, textareas, problem descriptions,
 // and custom exam elements allow selection, copy, cut, and paste freely.
 try {
-  const scriptContent = `
+  const scriptContent = String.raw`
 (function() {
   'use strict';
+  if (window.__fsebMainWorldInjected) return;
+  window.__fsebMainWorldInjected = true;
 
   // 0. Ensure SafeExamBrowser JS API is universally available in the window
   if (!window.SafeExamBrowser) {
@@ -251,7 +279,7 @@ try {
       updateKeys: function(cb) {
         if (typeof cb === 'function') {
           try {
-            var m = window.location.href.match(/[?&](?:id|cmid)=(\\d+)/);
+            var m = window.location.href.match(/[?&](?:id|cmid)=(\d+)/);
             cb(m ? m[1] : undefined);
           } catch (e) {
             console.warn(e);
@@ -262,7 +290,7 @@ try {
     try {
       Object.defineProperty(window, 'SafeExamBrowser', {
         value: {
-          version: '3.10.2.920',
+          version: '3.10.3.960',
           platform: 'Windows',
           security: _sebSecurity
         },
@@ -271,7 +299,7 @@ try {
       });
     } catch (e) {
       window.SafeExamBrowser = {
-        version: '3.10.2.920',
+        version: '3.10.3.960',
         platform: 'Windows',
         security: _sebSecurity
       };
@@ -588,13 +616,22 @@ try {
 
       if (!ed.__fsebKeysBound && typeof ed.addCommand === 'function' && window.monaco && window.monaco.KeyMod && window.monaco.KeyCode) {
         ed.__fsebKeysBound = true;
-        // Bind Ctrl+V directly in Monaco
+        // Bind Ctrl+V directly in Monaco using executeEdits for 100% verbatim paste (zero cascading indentation)
         ed.addCommand(window.monaco.KeyMod.CtrlCmd | window.monaco.KeyCode.KeyV, function() {
           if (navigator.clipboard && navigator.clipboard.readText) {
             navigator.clipboard.readText().then(function(t) {
               if (t) {
                 var clean = t.replace(/\r\r\n/g, '\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-                ed.trigger('keyboard', 'type', { text: clean });
+                var sels = (typeof ed.getSelections === 'function' && ed.getSelections()) || (ed.getSelection() ? [ed.getSelection()] : []);
+                if (sels.length > 0 && typeof ed.executeEdits === 'function') {
+                  if (typeof ed.pushUndoStop === 'function') ed.pushUndoStop();
+                  ed.executeEdits('fseb-paste', sels.map(function(s) {
+                    return { range: s, text: clean, forceMoveMarkers: true };
+                  }));
+                  if (typeof ed.pushUndoStop === 'function') ed.pushUndoStop();
+                } else {
+                  ed.trigger('fseb-paste', 'paste', { text: clean });
+                }
               }
             }).catch(function() {
               document.execCommand('paste');
@@ -611,7 +648,11 @@ try {
           if (model && sel) {
             var text = model.getValueInRange(sel);
             if (text && navigator.clipboard && navigator.clipboard.writeText) {
-              navigator.clipboard.writeText(text).catch(function() {});
+              navigator.clipboard.writeText(text).catch(function() {
+                document.execCommand('copy');
+              });
+            } else if (text) {
+              document.execCommand('copy');
             }
           }
         });
@@ -635,18 +676,32 @@ try {
     } catch (e) {}
   }
 
+  // Insert text verbatim into Ace Editor without triggering auto-indent / cascading indentation
+  function aceInsertVerbatim(ed, text) {
+    var clean = text.replace(/\r\r\n/g, '\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    if (ed.session && typeof ed.session.replace === 'function' && typeof ed.getSelectionRange === 'function') {
+      var range = ed.getSelectionRange();
+      var endPos = ed.session.replace(range, clean);
+      if (ed.selection && endPos) {
+        ed.selection.moveToPosition(endPos);
+        ed.selection.clearSelection();
+      }
+    } else {
+      ed.insert(clean);
+    }
+  }
+
   // Hook into Ace Editor (used by CodeChef) to ensure paste & copy are never blocked
   function patchAceEditor(editor) {
     if (!editor || editor.__fsebHooked) return;
     editor.__fsebHooked = true;
 
-    // 1. Ensure onPaste always inserts the clean text and cannot be neutralized by anti-cheat scripts
+    // 1. Ensure onPaste always inserts verbatim text without cascading indentation
     var origOnPaste = editor.onPaste;
     var safeOnPaste = function(text, event) {
       if (editor.$readOnly) return;
       if (typeof text === 'string' && text.length > 0) {
-        var cleanText = text.replace(/\r\r\n/g, '\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-        editor.insert(cleanText);
+        aceInsertVerbatim(editor, text);
         return;
       }
       if (origOnPaste) {
@@ -674,7 +729,7 @@ try {
         try { editor.commands.removeCommand(cmd); } catch (e) {}
       });
 
-      // Ensure Ctrl+V always pastes cleanly into Ace Editor
+      // Ensure Ctrl+V always pastes verbatim into Ace Editor
       editor.commands.addCommand({
         name: 'fsebPaste',
         bindKey: { win: 'Ctrl-V', mac: 'Command-V' },
@@ -682,8 +737,7 @@ try {
           if (navigator.clipboard && navigator.clipboard.readText) {
             navigator.clipboard.readText().then(function(t) {
               if (t) {
-                var clean = t.replace(/\r\r\n/g, '\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-                ed.insert(clean);
+                aceInsertVerbatim(ed, t);
               }
             }).catch(function() {
               document.execCommand('paste');
@@ -804,15 +858,29 @@ try {
     return text.replace(/\r\r\n/g, '\n').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   }
 
+  var _fsebClipGetCount = 0;
+  var _fsebClipSetCount = 0;
+
   if (typeof DataTransfer !== 'undefined' && DataTransfer.prototype && DataTransfer.prototype.getData) {
     try {
       var origGetData = DataTransfer.prototype.getData;
       DataTransfer.prototype.getData = function(format) {
+        _fsebClipGetCount++;
         var data = origGetData.apply(this, arguments);
         if (typeof data === 'string' && (format === 'text/plain' || format === 'text' || !format)) {
           return normalizeNewlines(data);
         }
         return data;
+      };
+    } catch (e) {}
+  }
+
+  if (typeof DataTransfer !== 'undefined' && DataTransfer.prototype && DataTransfer.prototype.setData) {
+    try {
+      var origSetData = DataTransfer.prototype.setData;
+      DataTransfer.prototype.setData = function(format, data) {
+        _fsebClipSetCount++;
+        return origSetData.apply(this, arguments);
       };
     } catch (e) {}
   }
@@ -875,21 +943,11 @@ try {
         var isEditorListener = isEditorTarget(this, null);
         var neutralize = isClip;
 
-        // For copy and cut, always neutralize anti-cheat blockers
-        if (type === 'copy' || type === 'cut') {
-          neutralize = true;
-        }
-
-        // For paste, if listener is directly on the editor, allow editor's own paste logic
-        if (type === 'paste' && isEditorListener) {
-          neutralize = false;
-        }
-
         if (isKey && evt) {
           var k = (evt.key || '').toLowerCase();
           var mod = evt.ctrlKey || evt.metaKey || evt.altKey;
           if (mod && CLIP_KEYS[k]) {
-            neutralize = true;
+            neutralize = !isEditorListener;
           }
           // Protect Shift + Arrow text selection outside code editors
           var isArrow =
@@ -909,7 +967,11 @@ try {
           var origPD = evt.preventDefault;
           var origSP = evt.stopPropagation;
           var origSIP = evt.stopImmediatePropagation;
-          evt.preventDefault = function() {};
+          var wantedPD = false;
+          var beforeGet = _fsebClipGetCount;
+          var beforeSet = _fsebClipSetCount;
+
+          evt.preventDefault = function() { wantedPD = true; };
           evt.stopPropagation = function() {};
           evt.stopImmediatePropagation = function() {};
 
@@ -924,6 +986,17 @@ try {
           evt.preventDefault = origPD;
           evt.stopPropagation = origSP;
           evt.stopImmediatePropagation = origSIP;
+
+          // Honor preventDefault() ONLY if this listener actually read/wrote clipboardData
+          // (e.g. VS Code Web / Monaco / Ace handling paste/copy/cut). Anti-cheat blockers
+          // call preventDefault() without touching clipboardData and stay neutralized.
+          if (
+            wantedPD &&
+            ((type === 'paste' && _fsebClipGetCount > beforeGet) ||
+              ((type === 'copy' || type === 'cut') && _fsebClipSetCount > beforeSet))
+          ) {
+            origPD.call(evt);
+          }
           return;
         }
 

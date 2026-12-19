@@ -103,7 +103,7 @@ export class SebLoader {
       try {
         const response = await fetch(currentUrl, {
           headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 SEB/3.10.2 FSEB/0.2.0',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 SEB/3.10.3.960 SEB',
             'Accept': 'application/seb, application/xml, text/xml, */*',
           },
           redirect: 'follow',
@@ -450,8 +450,8 @@ export class SebLoader {
         quitUrl,
       },
       compatibility: {
-        sebVersion: '3.10.2.920',
-        platform: 'SEB_Windows_3.10.2.920',
+        sebVersion: '3.10.3.960',
+        platform: 'SEB_Windows_3.10.3.960',
       },
       windowSwitching: dict['windowSwitching'] !== undefined ? Boolean(dict['windowSwitching']) : true,
       examTitle,
